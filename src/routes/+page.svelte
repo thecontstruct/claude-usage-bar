@@ -35,6 +35,11 @@
     isLoggedIn: true,
   });
 
+  // Track if we have successfully loaded data at least once
+  let hasLoadedOnce = $state(false);
+  // Track if a refresh is in progress (for showing subtle indicator)
+  let isRefreshing = $state(false);
+
   let refreshInterval: ReturnType<typeof setInterval> | null = null;
   let unlistenRefresh: (() => void) | null = null;
   let unlistenLogin: (() => void) | null = null;
@@ -50,7 +55,12 @@
   }
 
   async function refresh() {
-    usageData.isLoading = true;
+    // Only show full loading screen on initial load (no data yet)
+    // Otherwise show subtle refresh indicator
+    if (!hasLoadedOnce) {
+      usageData.isLoading = true;
+    }
+    isRefreshing = true;
     usageData.error = null;
 
     try {
@@ -72,6 +82,7 @@
           isLoggedIn: true,
           error: null,
         };
+        hasLoadedOnce = true;
 
         // Update tray
         const color = getColorForPercent(usageData.sessionPercent);
@@ -93,6 +104,8 @@
     } catch (err) {
       usageData.isLoading = false;
       usageData.error = `Error: ${err}`;
+    } finally {
+      isRefreshing = false;
     }
   }
 
@@ -221,9 +234,15 @@
   </main>
 
   <footer class="footer">
-    <span class="last-updated">Updated: {formatLastUpdated(usageData.lastUpdated)}</span>
+    <span class="last-updated">
+      {#if isRefreshing}
+        Refreshing...
+      {:else}
+        Updated: {formatLastUpdated(usageData.lastUpdated)}
+      {/if}
+    </span>
     <div class="footer-actions">
-      <button class="icon-button" onclick={refresh} title="Refresh">
+      <button class="icon-button" class:spinning={isRefreshing} onclick={refresh} title="Refresh" disabled={isRefreshing}>
         <span class="refresh-icon">&#x21bb;</span>
       </button>
       <button class="quit-button" onclick={quit}>Quit</button>
@@ -481,13 +500,23 @@
     transition: all 0.15s ease;
   }
 
-  .icon-button:hover {
+  .icon-button:hover:not(:disabled) {
     background-color: #3f3f46;
     color: #fafafa;
   }
 
+  .icon-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.7;
+  }
+
+  .icon-button.spinning .refresh-icon {
+    animation: spin 0.8s linear infinite;
+  }
+
   .refresh-icon {
     font-size: 16px;
+    display: inline-block;
   }
 
   .quit-button {
@@ -578,7 +607,7 @@
       color: #71717a;
     }
 
-    .icon-button:hover {
+    .icon-button:hover:not(:disabled) {
       background-color: #e4e4e7;
       color: #18181b;
     }
