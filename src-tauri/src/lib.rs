@@ -227,13 +227,15 @@ fn update_tray_label<R: Runtime>(app: tauri::AppHandle<R>, label: String) -> Res
 fn update_tray_icon<R: Runtime>(app: tauri::AppHandle<R>, color: String) -> Result<(), String> {
     let tray = app.tray_by_id("main-tray").ok_or("Tray not found")?;
 
-    let icon_path = match color.as_str() {
+    let icon_name = match color.as_str() {
         "green" => "icons/tray-green.png",
         "orange" => "icons/tray-orange.png",
         "red" => "icons/tray-red.png",
         _ => return Err(format!("Unknown color: {}", color)),
     };
 
+    let resource_path = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let icon_path = resource_path.join(icon_name);
     let icon = Image::from_path(icon_path).map_err(|e| e.to_string())?;
     tray.set_icon(Some(icon)).map_err(|e| e.to_string())?;
     Ok(())
@@ -329,7 +331,8 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&refresh_item, &quit_item])?;
 
             // Load initial tray icon
-            let icon = Image::from_path("icons/tray-green.png")
+            let resource_path = app.path().resource_dir().expect("Failed to get resource dir");
+            let icon = Image::from_path(resource_path.join("icons/tray-green.png"))
                 .unwrap_or_else(|_| app.default_window_icon().unwrap().clone());
 
             // Build the tray icon
