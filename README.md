@@ -2,8 +2,11 @@
 
 A menu bar app that displays your Claude usage in real-time.
 
+![Screenshot](./screenshot.png)
+
 ## Features
 
+- Specifically designed for Claude Pro and Max usage tracking
 - Shows current session usage percentage in the menu bar
 - Displays weekly usage limits (all models and Sonnet-only)
 - Shows extra usage spending and remaining balance
@@ -11,6 +14,8 @@ A menu bar app that displays your Claude usage in real-time.
 - Native notifications at 80% and 95% usage thresholds
 - Auto-refresh every 5 minutes (with manual refresh option)
 - Optional auto-start on login
+
+Unlike other usage trackers, this app loads the actual "Claude usage" web page under the hood to get accurate usage data.
 
 ## Installation
 
