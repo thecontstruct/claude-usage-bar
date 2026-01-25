@@ -2,7 +2,7 @@
 
 A menu bar app that displays your Claude usage in real-time.
 
-![Screenshot](./screenshot.png)
+<div align="center"><img src="screenshot.png" width="400" /></div>
 
 ## Features
 
