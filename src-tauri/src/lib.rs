@@ -345,7 +345,11 @@ fn apply_usage_to_tray<R: Runtime>(app: &tauri::AppHandle<R>, data: &UsageData) 
     } else if data.error.is_some() || data.session_percent.is_none() {
         "!".to_string()
     } else {
-        format!("{}%", data.session_percent.unwrap_or(0))
+        let weekly = data
+            .weekly_all_models_percent
+            .map(|w| format!("{}%", w))
+            .unwrap_or_else(|| "–".to_string());
+        format!("{}% / {}", data.session_percent.unwrap_or(0), weekly)
     };
     let _ = update_tray_label(app.clone(), label);
     if data.is_logged_in && data.error.is_none() {
