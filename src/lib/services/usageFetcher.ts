@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { UsageData } from '../types';
 
-interface RustUsageData {
+export interface RustUsageData {
   sessionPercent: number | null;
   sessionResetTime: string | null;
   weeklyAllModelsPercent: number | null;
@@ -18,50 +18,53 @@ interface RustUsageData {
   error: string | null;
 }
 
-interface FetchResult {
+export interface FetchResult {
   success: boolean;
   data?: Partial<UsageData>;
   error?: string;
   isLoggedIn?: boolean;
 }
 
+export function mapRustUsage(result: RustUsageData): FetchResult {
+  if (!result.isLoggedIn) {
+    return {
+      success: false,
+      isLoggedIn: false,
+      error: result.error || 'Not logged in to Claude',
+    };
+  }
+
+  if (result.error) {
+    return {
+      success: false,
+      isLoggedIn: true,
+      error: result.error,
+    };
+  }
+
+  return {
+    success: true,
+    isLoggedIn: true,
+    data: {
+      sessionPercent: result.sessionPercent ?? 0,
+      sessionResetTime: result.sessionResetTime ?? '',
+      weeklyAllModelsPercent: result.weeklyAllModelsPercent ?? 0,
+      weeklyAllModelsReset: result.weeklyAllModelsReset ?? '',
+      weeklySonnetPercent: result.weeklySonnetPercent ?? 0,
+      weeklySonnetReset: result.weeklySonnetReset ?? '',
+      extraSpent: result.extraSpent,
+      extraLimit: result.extraLimit,
+      extraBalance: result.extraBalance,
+      extraPercent: result.extraPercent,
+      extraReset: result.extraReset,
+    },
+  };
+}
+
 export async function fetchUsageData(): Promise<FetchResult> {
   try {
     const result = await invoke<RustUsageData>('fetch_usage');
-
-    if (!result.isLoggedIn) {
-      return {
-        success: false,
-        isLoggedIn: false,
-        error: result.error || 'Not logged in to Claude',
-      };
-    }
-
-    if (result.error) {
-      return {
-        success: false,
-        isLoggedIn: true,
-        error: result.error,
-      };
-    }
-
-    return {
-      success: true,
-      isLoggedIn: true,
-      data: {
-        sessionPercent: result.sessionPercent ?? 0,
-        sessionResetTime: result.sessionResetTime ?? '',
-        weeklyAllModelsPercent: result.weeklyAllModelsPercent ?? 0,
-        weeklyAllModelsReset: result.weeklyAllModelsReset ?? '',
-        weeklySonnetPercent: result.weeklySonnetPercent ?? 0,
-        weeklySonnetReset: result.weeklySonnetReset ?? '',
-        extraSpent: result.extraSpent,
-        extraLimit: result.extraLimit,
-        extraBalance: result.extraBalance,
-        extraPercent: result.extraPercent,
-        extraReset: result.extraReset,
-      },
-    };
+    return mapRustUsage(result);
   } catch (err) {
     return {
       success: false,
@@ -70,24 +73,24 @@ export async function fetchUsageData(): Promise<FetchResult> {
   }
 }
 
-export async function updateTrayLabel(label: string): Promise<void> {
+export async function refreshUsageNow(): Promise<FetchResult> {
   try {
-    await invoke('update_tray_label', { label });
+    const result = await invoke<RustUsageData>('refresh_usage_now');
+    return mapRustUsage(result);
   } catch (err) {
-    console.error('Failed to update tray label:', err);
+    return {
+      success: false,
+      error: `Failed to fetch usage: ${err}`,
+    };
   }
 }
 
-export async function updateTrayIcon(color: 'green' | 'orange' | 'red'): Promise<void> {
-  try {
-    await invoke('update_tray_icon', { color });
-  } catch (err) {
-    console.error('Failed to update tray icon:', err);
-  }
-}
-
-export async function listenForRefreshRequests(callback: () => void): Promise<() => void> {
-  const unlisten = await listen('refresh-requested', callback);
+export async function listenForUsageUpdates(
+  callback: (result: FetchResult) => void,
+): Promise<() => void> {
+  const unlisten = await listen<RustUsageData>('usage-updated', (event) => {
+    callback(mapRustUsage(event.payload));
+  });
   return unlisten;
 }
 

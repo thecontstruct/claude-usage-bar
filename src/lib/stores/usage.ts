@@ -94,6 +94,6 @@ export function setLoggedOut() {
   usageStore.update((current) => ({
     ...current,
     isLoggedIn: false,
-    error: 'Not logged in to Claude. Please log in via Safari.',
+    error: 'Sign in to Claude to see usage.',
   }));
 }

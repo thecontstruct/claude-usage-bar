@@ -5,17 +5,14 @@
   import UsageSection from '$lib/components/UsageSection.svelte';
   import { type UsageData, getColorForPercent, getTimeElapsedPercent } from '$lib/types';
   import {
-    fetchUsageData,
-    updateTrayLabel,
-    updateTrayIcon,
-    listenForRefreshRequests,
+    refreshUsageNow,
+    listenForUsageUpdates,
     openLoginWindow,
     listenForLoginSuccess,
+    type FetchResult,
   } from '$lib/services/usageFetcher';
   import { checkAndNotify, resetNotificationFlags } from '$lib/utils/notifications';
   import { initAutostart } from '$lib/services/autostart';
-
-  const REFRESH_INTERVAL = 5 * 60 * 1000; // 5 minutes
 
   let usageData: UsageData = $state({
     sessionPercent: 0,
@@ -40,11 +37,11 @@
   // Track if a refresh is in progress (for showing subtle indicator)
   let isRefreshing = $state(false);
 
-  let refreshInterval: ReturnType<typeof setInterval> | null = null;
-  let unlistenRefresh: (() => void) | null = null;
+  let unlistenUsage: (() => void) | null = null;
   let unlistenLogin: (() => void) | null = null;
   let unlistenFocus: (() => void) | null = null;
   let previousResetTime = '';
+  let promptedLogin = false;
 
   async function handleLogin() {
     await openLoginWindow();
@@ -54,9 +51,44 @@
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
+  function applyFetchResult(result: FetchResult) {
+    if (result.success && result.data && result.data.sessionPercent == null) {
+      usageData.isLoading = false;
+      usageData.isLoggedIn = true;
+      usageData.error = 'Signed in, but the usage response had no session percent.';
+    } else if (result.success && result.data) {
+      if (previousResetTime && result.data.sessionResetTime !== previousResetTime) {
+        resetNotificationFlags();
+      }
+      previousResetTime = result.data.sessionResetTime || '';
+
+      usageData = {
+        ...usageData,
+        ...result.data,
+        lastUpdated: new Date(),
+        isLoading: false,
+        isLoggedIn: true,
+        error: null,
+      };
+      hasLoadedOnce = true;
+
+      void checkAndNotify(usageData.sessionPercent, usageData.sessionResetTime);
+    } else {
+      usageData.isLoading = false;
+      if (result.isLoggedIn === false) {
+        usageData.isLoggedIn = false;
+        usageData.error = 'Sign in to Claude to see usage.';
+        if (!promptedLogin) {
+          promptedLogin = true;
+          void openLoginWindow();
+        }
+      } else {
+        usageData.error = result.error || 'Failed to fetch usage data';
+      }
+    }
+  }
+
   async function refresh() {
-    // Only show full loading screen on initial load (no data yet)
-    // Otherwise show subtle refresh indicator
     if (!hasLoadedOnce) {
       usageData.isLoading = true;
     }
@@ -64,43 +96,7 @@
     usageData.error = null;
 
     try {
-      const result = await fetchUsageData();
-
-      if (result.success && result.data) {
-        // Check if session reset happened (reset time changed significantly)
-        if (previousResetTime && result.data.sessionResetTime !== previousResetTime) {
-          resetNotificationFlags();
-        }
-        previousResetTime = result.data.sessionResetTime || '';
-
-        // Update usage data
-        usageData = {
-          ...usageData,
-          ...result.data,
-          lastUpdated: new Date(),
-          isLoading: false,
-          isLoggedIn: true,
-          error: null,
-        };
-        hasLoadedOnce = true;
-
-        // Update tray
-        const color = getColorForPercent(usageData.sessionPercent);
-        await updateTrayLabel(`${usageData.sessionPercent}%`);
-        await updateTrayIcon(color);
-
-        // Check notifications
-        await checkAndNotify(usageData.sessionPercent, usageData.sessionResetTime);
-      } else {
-        usageData.isLoading = false;
-        if (result.isLoggedIn === false) {
-          usageData.isLoggedIn = false;
-          usageData.error = 'Not logged in to Claude. Please log in via Safari.';
-          await updateTrayLabel('?');
-        } else {
-          usageData.error = result.error || 'Failed to fetch usage data';
-        }
-      }
+      applyFetchResult(await refreshUsageNow());
     } catch (err) {
       usageData.isLoading = false;
       usageData.error = `Error: ${err}`;
@@ -117,18 +113,13 @@
     // Initialize autostart on first run
     await initAutostart();
 
-    // Initial fetch
-    await refresh();
+    unlistenUsage = await listenForUsageUpdates((result) => {
+      applyFetchResult(result);
+      isRefreshing = false;
+    });
 
-    // Set up auto-refresh
-    refreshInterval = setInterval(refresh, REFRESH_INTERVAL);
-
-    // Listen for refresh requests from tray menu
-    unlistenRefresh = await listenForRefreshRequests(refresh);
-
-    // Listen for login success to auto-refresh
-    unlistenLogin = await listenForLoginSuccess(async () => {
-      await refresh();
+    unlistenLogin = await listenForLoginSuccess(() => {
+      promptedLogin = false;
     });
 
     // Hide window when it loses focus
@@ -141,11 +132,8 @@
   });
 
   onDestroy(() => {
-    if (refreshInterval) {
-      clearInterval(refreshInterval);
-    }
-    if (unlistenRefresh) {
-      unlistenRefresh();
+    if (unlistenUsage) {
+      unlistenUsage();
     }
     if (unlistenLogin) {
       unlistenLogin();
@@ -171,7 +159,7 @@
       <div class="not-logged-in">
         <span class="info-icon">i</span>
         <div class="login-content">
-          <span>Please log in to Claude to view usage data.</span>
+          <span>Sign in to Claude in the window that opened. This app keeps its own login, separate from Safari.</span>
           <button class="login-button" onclick={handleLogin}>Sign in to Claude</button>
         </div>
       </div>
