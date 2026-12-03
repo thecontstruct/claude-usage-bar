@@ -3,103 +3,34 @@
   import { exit } from '@tauri-apps/plugin-process';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import UsageSection from '$lib/components/UsageSection.svelte';
-  import { type UsageData, getColorForPercent, getTimeElapsedPercent } from '$lib/types';
+  import { type UsageSnapshot, getColorForPercent } from '$lib/types';
   import {
+    getUsageSnapshot,
     refreshUsageNow,
     listenForUsageUpdates,
-    openLoginWindow,
-    listenForLoginSuccess,
-    type FetchResult,
   } from '$lib/services/usageFetcher';
-  import { checkAndNotify, resetNotificationFlags } from '$lib/utils/notifications';
   import { initAutostart } from '$lib/services/autostart';
 
-  let usageData: UsageData = $state({
-    sessionPercent: 0,
-    sessionResetTime: '',
-    weeklyAllModelsPercent: 0,
-    weeklyAllModelsReset: '',
-    weeklySonnetPercent: 0,
-    weeklySonnetReset: '',
-    extraSpent: null,
-    extraLimit: null,
-    extraBalance: null,
-    extraPercent: null,
-    extraReset: null,
-    lastUpdated: new Date(),
-    error: null,
-    isLoading: true,
-    isLoggedIn: true,
-  });
-
-  // Track if we have successfully loaded data at least once
-  let hasLoadedOnce = $state(false);
-  // Track if a refresh is in progress (for showing subtle indicator)
+  let snapshot: UsageSnapshot | null = $state(null);
+  let loadError: string | null = $state(null);
+  // A refresh is in progress (for the spinning button)
   let isRefreshing = $state(false);
 
   let unlistenUsage: (() => void) | null = null;
-  let unlistenLogin: (() => void) | null = null;
   let unlistenFocus: (() => void) | null = null;
-  let previousResetTime = '';
-  let promptedLogin = false;
 
-  async function handleLogin() {
-    await openLoginWindow();
-  }
-
-  function formatLastUpdated(date: Date): string {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
-
-  function applyFetchResult(result: FetchResult) {
-    if (result.success && result.data && result.data.sessionPercent == null) {
-      usageData.isLoading = false;
-      usageData.isLoggedIn = true;
-      usageData.error = 'Signed in, but the usage response had no session percent.';
-    } else if (result.success && result.data) {
-      if (previousResetTime && result.data.sessionResetTime !== previousResetTime) {
-        resetNotificationFlags();
-      }
-      previousResetTime = result.data.sessionResetTime || '';
-
-      usageData = {
-        ...usageData,
-        ...result.data,
-        lastUpdated: new Date(),
-        isLoading: false,
-        isLoggedIn: true,
-        error: null,
-      };
-      hasLoadedOnce = true;
-
-      void checkAndNotify(usageData.sessionPercent, usageData.sessionResetTime);
-    } else {
-      usageData.isLoading = false;
-      if (result.isLoggedIn === false) {
-        usageData.isLoggedIn = false;
-        usageData.error = 'Sign in to Claude to see usage.';
-        if (!promptedLogin) {
-          promptedLogin = true;
-          void openLoginWindow();
-        }
-      } else {
-        usageData.error = result.error || 'Failed to fetch usage data';
-      }
-    }
+  function formatLastUpdated(iso: string | undefined): string {
+    if (!iso) return '--';
+    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
   async function refresh() {
-    if (!hasLoadedOnce) {
-      usageData.isLoading = true;
-    }
     isRefreshing = true;
-    usageData.error = null;
-
+    loadError = null;
     try {
-      applyFetchResult(await refreshUsageNow());
+      snapshot = await refreshUsageNow();
     } catch (err) {
-      usageData.isLoading = false;
-      usageData.error = `Error: ${err}`;
+      loadError = `Error: ${err}`;
     } finally {
       isRefreshing = false;
     }
@@ -113,14 +44,16 @@
     // Initialize autostart on first run
     await initAutostart();
 
-    unlistenUsage = await listenForUsageUpdates((result) => {
-      applyFetchResult(result);
+    unlistenUsage = await listenForUsageUpdates((next) => {
+      snapshot = next;
       isRefreshing = false;
     });
 
-    unlistenLogin = await listenForLoginSuccess(() => {
-      promptedLogin = false;
-    });
+    // The first check may have finished before this window was ready.
+    const current = await getUsageSnapshot();
+    if (current && !snapshot) {
+      snapshot = current;
+    }
 
     // Hide window when it loses focus
     const appWindow = getCurrentWindow();
@@ -135,9 +68,6 @@
     if (unlistenUsage) {
       unlistenUsage();
     }
-    if (unlistenLogin) {
-      unlistenLogin();
-    }
     if (unlistenFocus) {
       unlistenFocus();
     }
@@ -150,74 +80,89 @@
   </header>
 
   <main class="content">
-    {#if usageData.isLoading}
+    {#if loadError}
+      <div class="error">
+        <span class="error-icon">!</span>
+        <span>{loadError}</span>
+      </div>
+    {/if}
+    {#if !snapshot}
       <div class="loading">
         <span class="loading-spinner"></span>
         <span>Loading usage data...</span>
       </div>
-    {:else if !usageData.isLoggedIn}
-      <div class="not-logged-in">
-        <span class="info-icon">i</span>
-        <div class="login-content">
-          <span>Sign in to Claude in the window that opened. This app keeps its own login, separate from Safari.</span>
-          <button class="login-button" onclick={handleLogin}>Sign in to Claude</button>
-        </div>
-      </div>
-    {:else if usageData.error}
-      <div class="error">
-        <span class="error-icon">!</span>
-        <span>{usageData.error}</span>
-      </div>
     {:else}
-      <UsageSection
-        title="Current Session"
-        percent={usageData.sessionPercent}
-        resetTime={usageData.sessionResetTime}
-        color={getColorForPercent(usageData.sessionPercent)}
-        timeElapsedPercent={getTimeElapsedPercent(usageData.sessionResetTime)}
-      />
-
-      <UsageSection
-        title="Weekly - All Models"
-        percent={usageData.weeklyAllModelsPercent}
-        resetTime={usageData.weeklyAllModelsReset}
-        color={getColorForPercent(usageData.weeklyAllModelsPercent)}
-      />
-
-      <UsageSection
-        title="Weekly - Sonnet Only"
-        percent={usageData.weeklySonnetPercent}
-        resetTime={usageData.weeklySonnetReset}
-        color={getColorForPercent(usageData.weeklySonnetPercent)}
-      />
-
-      {#if usageData.extraSpent !== null}
-        <div class="extra-section">
-          <div class="section-header">
-            <span class="section-title">Extra Usage</span>
-            <span class="reset-time">Resets: {usageData.extraReset}</span>
+      {#each snapshot.accounts as account (account.id)}
+        <section class="account">
+          <div class="account-header">
+            <span class="account-name">{account.name}</span>
+            {#if account.subscription}
+              <span class="account-badge">{account.subscription}</span>
+            {/if}
           </div>
-          <div class="extra-details">
-            <div class="extra-row">
-              <span class="extra-label">Spent</span>
-              <span class="extra-value">{usageData.extraSpent?.toFixed(2)} / {usageData.extraLimit?.toFixed(2)}</span>
+
+          {#if account.error}
+            <div class="error">
+              <span class="error-icon">!</span>
+              <span>{account.error}</span>
             </div>
-            <div class="extra-row">
-              <span class="extra-label">Balance</span>
-              <span class="extra-value balance">{usageData.extraBalance?.toFixed(2)}</span>
-            </div>
-          </div>
-          <div class="extra-bar-container">
-            <div class="extra-bar">
-              <div
-                class="extra-bar-fill"
-                style="width: {Math.min(usageData.extraPercent ?? 0, 100)}%;"
-              ></div>
-            </div>
-            <span class="extra-percent">{usageData.extraPercent}%</span>
-          </div>
-        </div>
-      {/if}
+          {:else}
+            {#if account.session && account.session.percent !== null}
+              <UsageSection
+                title="Current Session"
+                percent={account.session.percent}
+                resetTime={account.session.resetText ?? '–'}
+                color={getColorForPercent(account.session.percent)}
+                timeElapsedPercent={account.session.elapsedPercent ?? undefined}
+              />
+            {/if}
+
+            {#if account.weekly && account.weekly.percent !== null}
+              <UsageSection
+                title="Weekly - All Models"
+                percent={account.weekly.percent}
+                resetTime={account.weekly.resetText ?? '–'}
+                color={getColorForPercent(account.weekly.percent)}
+              />
+            {/if}
+
+            {#each account.scoped as scoped (scoped.name)}
+              <UsageSection
+                title={`Weekly - ${scoped.name}`}
+                percent={scoped.percent}
+                resetTime={scoped.resetText ?? '–'}
+                color={getColorForPercent(scoped.percent)}
+              />
+            {/each}
+
+            {#if account.credits}
+              <div class="extra-section">
+                <div class="section-header">
+                  <span class="section-title">Usage credits</span>
+                  <span class="reset-time">Resets: {account.credits.resetText ?? '–'}</span>
+                </div>
+                <div class="extra-details">
+                  <div class="extra-row">
+                    <span class="extra-label">Spent</span>
+                    <span class="extra-value">{account.credits.spentText} / {account.credits.limitText}</span>
+                  </div>
+                </div>
+                <div class="extra-bar-container">
+                  <div class="extra-bar">
+                    <div
+                      class="extra-bar-fill"
+                      style="width: {Math.min(account.credits.percent, 100)}%;"
+                    ></div>
+                  </div>
+                  <span class="extra-percent">{account.credits.percent}%</span>
+                </div>
+              </div>
+            {:else if account.creditsNote}
+              <div class="note">{account.creditsNote}</div>
+            {/if}
+          {/if}
+        </section>
+      {/each}
     {/if}
   </main>
 
@@ -226,7 +171,7 @@
       {#if isRefreshing}
         Refreshing...
       {:else}
-        Updated: {formatLastUpdated(usageData.lastUpdated)}
+        Updated: {formatLastUpdated(snapshot?.updatedAt)}
       {/if}
     </span>
     <div class="footer-actions">
@@ -257,7 +202,7 @@
 
   .popup {
     width: 320px;
-    height: 400px;
+    height: 620px;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -327,51 +272,40 @@
     }
   }
 
-  .not-logged-in {
+  .account {
+    padding: 4px 0 8px;
+    border-bottom: 2px solid #3f3f46;
+  }
+
+  .account:last-child {
+    border-bottom: none;
+  }
+
+  .account-header {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 12px;
-    background-color: #1e3a5f;
-    border-radius: 6px;
-    margin-top: 12px;
-    font-size: 13px;
+    padding: 10px 0 2px;
   }
 
-  .info-icon {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 20px;
-    height: 20px;
-    background-color: #3b82f6;
-    border-radius: 50%;
-    font-size: 12px;
-    font-weight: bold;
-    color: #ffffff;
-    flex-shrink: 0;
+  .account-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: #fafafa;
   }
 
-  .login-content {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
+  .account-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 8px;
+    background-color: #3f3f46;
+    color: #d4d4d8;
   }
 
-  .login-button {
-    padding: 8px 16px;
-    background-color: #3b82f6;
-    border: none;
-    border-radius: 6px;
-    color: #ffffff;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background-color 0.15s ease;
-  }
-
-  .login-button:hover {
-    background-color: #2563eb;
+  .note {
+    margin-top: 8px;
+    font-size: 11px;
+    color: #71717a;
   }
 
   .extra-section {
@@ -419,10 +353,6 @@
     font-size: 12px;
     color: #fafafa;
     font-weight: 500;
-  }
-
-  .extra-value.balance {
-    color: #22c55e;
   }
 
   .extra-bar-container {
@@ -526,6 +456,19 @@
 
   /* Light mode */
   @media (prefers-color-scheme: light) {
+    .account {
+      border-bottom-color: #e4e4e7;
+    }
+
+    .account-name {
+      color: #18181b;
+    }
+
+    .account-badge {
+      background-color: #e4e4e7;
+      color: #3f3f46;
+    }
+
     :global(body) {
       color: #18181b;
       background-color: #ffffff;
@@ -554,11 +497,6 @@
     .loading-spinner {
       border-color: #e4e4e7;
       border-top-color: #71717a;
-    }
-
-    .not-logged-in {
-      background-color: #dbeafe;
-      color: #1e40af;
     }
 
     .extra-section {

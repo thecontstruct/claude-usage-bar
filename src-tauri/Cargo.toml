@@ -28,6 +28,9 @@ tauri-plugin-notification = "2.3.3"
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-shell = "2.3.4"
 tauri-plugin-process = "2"
-tokio = { version = "1", features = ["sync", "time"] }
-urlencoding = "2"
+tokio = { version = "1", features = ["sync", "time", "process", "rt", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
+toml = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 

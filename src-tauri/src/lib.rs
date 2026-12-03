@@ -1,14 +1,17 @@
+mod usage;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    webview::WebviewWindowBuilder,
     Emitter, Manager, Runtime,
 };
-use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use tauri_plugin_notification::{NotificationExt, PermissionState};
+use usage::{NotifyFlags, NotifyLevel, Snapshot};
 
 const USAGE_REFRESH_SECS: u64 = 5 * 60;
 
@@ -17,418 +20,158 @@ struct TrayState {
     tray_id: String,
 }
 
-const CLAUDE_WEBVIEW_LABEL: &str = "claude-session";
-
-struct PageSignal(Mutex<Option<String>>);
-
 struct UsagePollState {
     fetching: AtomicBool,
+    snapshot: Mutex<Option<Snapshot>>,
+    notify_flags: Mutex<HashMap<String, NotifyFlags>>,
+    client: reqwest::Client,
 }
 
 impl UsagePollState {
     fn new() -> Self {
         Self {
             fetching: AtomicBool::new(false),
+            snapshot: Mutex::new(None),
+            notify_flags: Mutex::new(HashMap::new()),
+            client: usage::build_client().expect("HTTP client"),
         }
     }
 }
 
-fn store_page_signal<R: Runtime>(window: &tauri::WebviewWindow<R>, title: &str) {
-    let Some(encoded) = title.strip_prefix("TAURI:") else {
-        return;
+fn apply_snapshot_to_tray<R: Runtime>(app: &tauri::AppHandle<R>, snapshot: &Snapshot) {
+    let _ = update_tray_label(app.clone(), usage::tray_title(&snapshot.accounts));
+    if let Some(color) = usage::tray_color(&snapshot.accounts) {
+        let _ = update_tray_icon(app.clone(), color.to_string());
+    }
+}
+
+fn send_notification<R: Runtime>(app: &tauri::AppHandle<R>, title: &str, body: &str) {
+    let notification = app.notification();
+    let granted = match notification.permission_state() {
+        Ok(PermissionState::Granted) => true,
+        _ => matches!(
+            notification.request_permission(),
+            Ok(PermissionState::Granted)
+        ),
     };
-    if let Some(state) = window.try_state::<PageSignal>() {
-        if let Ok(mut slot) = state.0.lock() {
-            *slot = Some(encoded.to_string());
-        }
+    if granted {
+        let _ = notification.builder().title(title).body(body).show();
     }
 }
 
-fn clear_page_signal<R: Runtime>(app: &tauri::AppHandle<R>) {
-    if let Some(state) = app.try_state::<PageSignal>() {
-        if let Ok(mut slot) = state.0.lock() {
-            *slot = None;
-        }
-    }
-}
-
-fn take_page_signal<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
-    let state = app.try_state::<PageSignal>()?;
-    let value = state.0.lock().ok()?.take();
-    value
-}
-
-#[derive(Debug, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageData {
-    pub session_percent: Option<i32>,
-    pub session_reset_time: Option<String>,
-    pub weekly_all_models_percent: Option<i32>,
-    pub weekly_all_models_reset: Option<String>,
-    pub weekly_sonnet_percent: Option<i32>,
-    pub weekly_sonnet_reset: Option<String>,
-    pub extra_spent: Option<f64>,
-    pub extra_limit: Option<f64>,
-    pub extra_balance: Option<f64>,
-    pub extra_percent: Option<i32>,
-    pub extra_reset: Option<String>,
-    pub is_logged_in: bool,
-    pub error: Option<String>,
-}
-
-/// Get or create the persistent Claude session webview
-fn get_or_create_claude_webview<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    url: &str,
-    navigate: bool,
-) -> Result<tauri::WebviewWindow<R>, String> {
-    if let Some(existing) = app.get_webview_window(CLAUDE_WEBVIEW_LABEL) {
-        if navigate {
-            existing
-                .eval(&format!("window.location.href = '{}';", url))
-                .map_err(|e| format!("Failed to navigate: {}", e))?;
-        }
-        Ok(existing)
-    } else {
-        // Create new webview - hidden from dock/taskbar
-        WebviewWindowBuilder::new(
-            app,
-            CLAUDE_WEBVIEW_LABEL,
-            tauri::WebviewUrl::External(url.parse().unwrap()),
-        )
-        .title("Claude")
-        .inner_size(500.0, 700.0)
-        .visible(false)
-        .on_document_title_changed(|window, title| store_page_signal(&window, &title))
-        .build()
-        .map_err(|e| format!("Failed to create webview: {}", e))
-    }
-}
-
-const USAGE_FETCH_SCRIPT: &str = r#"
-(function() {
-(async function() {
-    const data = {
-        sessionPercent: null,
-        sessionResetTime: null,
-        weeklyAllModelsPercent: null,
-        weeklyAllModelsReset: null,
-        weeklySonnetPercent: null,
-        weeklySonnetReset: null,
-        extraSpent: null,
-        extraLimit: null,
-        extraBalance: null,
-        extraPercent: null,
-        extraReset: null,
-        isLoggedIn: true,
-        error: null
-    };
-
-    function asPercent(value) {
-        if (value == null || !Number.isFinite(value)) return null;
-        const percent = value > 1 ? value : value * 100;
-        return Math.round(percent);
-    }
-
-    function formatReset(iso) {
-        if (!iso) return null;
-        const then = Date.parse(iso);
-        if (!Number.isFinite(then)) return null;
-        const minutesLeft = Math.round((then - Date.now()) / 60000);
-        if (minutesLeft <= 0) return 'now';
-        if (minutesLeft < 48 * 60) {
-            const hours = Math.floor(minutesLeft / 60);
-            const minutes = minutesLeft % 60;
-            if (hours > 0) return hours + ' hr ' + minutes + ' min';
-            return minutes + ' min';
-        }
-        return new Date(then).toLocaleString(undefined, {
-            weekday: 'short',
-            hour: 'numeric',
-            minute: '2-digit'
-        });
-    }
-
-    function publish() {
-        document.title = 'TAURI:' + encodeURIComponent(JSON.stringify(data));
-    }
-
-    function loggedOut() {
-        data.isLoggedIn = false;
-        data.error = 'Not logged in to Claude.';
-        publish();
-    }
-
-    try {
-        const orgRes = await fetch('https://claude.ai/api/organizations', { credentials: 'include', signal: AbortSignal.timeout(8000) });
-        if (orgRes.status === 401 || orgRes.status === 403 || (orgRes.redirected && orgRes.url.includes('/login'))) {
-            loggedOut();
-            return;
-        }
-        if (!orgRes.ok) {
-            data.error = 'Usage request failed (' + orgRes.status + ').';
-            publish();
-            return;
-        }
-        const orgs = await orgRes.json();
-        const raw = Array.isArray(orgs) ? orgs : (orgs && (orgs.organizations || orgs.data)) || [orgs];
-        const list = Array.isArray(raw) ? raw : [raw];
-        const hasChat = (org) => {
-            const caps = org && (org.capabilities || []);
-            return Array.isArray(caps) && caps.some((cap) => cap === 'chat' || (cap && (cap.name === 'chat' || cap.type === 'chat')));
-        };
-        const ids = [];
-        const pushId = (org) => {
-            const id = org && (org.uuid || org.id);
-            if (typeof id === 'string' && /^[0-9a-f-]{16,}$/i.test(id) && !ids.includes(id)) ids.push(id);
-        };
-        list.filter(hasChat).forEach(pushId);
-        list.forEach(pushId);
-        if (ids.length === 0) {
-            data.error = 'No Claude organization was returned.';
-            publish();
-            return;
-        }
-        for (const orgId of ids) {
-            const usageRes = await fetch('https://claude.ai/api/organizations/' + orgId + '/usage', { credentials: 'include', signal: AbortSignal.timeout(8000) });
-            if (usageRes.status === 401 || usageRes.status === 403 || (usageRes.redirected && usageRes.url.includes('/login'))) {
-                loggedOut();
-                return;
-            }
-            if (!usageRes.ok) {
-                data.error = 'Usage request failed (' + usageRes.status + ').';
-                continue;
-            }
-            const usage = await usageRes.json();
-            const five = usage.five_hour || {};
-            const week = usage.seven_day || {};
-            const sonnet = usage.seven_day_sonnet || {};
-            const limits = Array.isArray(usage.limits) ? usage.limits : [];
-            let session = asPercent(five.utilization);
-            let sessionReset = five.resets_at || null;
-            let weekly = asPercent(week.utilization);
-            let weeklyReset = week.resets_at || null;
-            let sonnetPercent = asPercent(sonnet.utilization);
-            let sonnetReset = sonnet.resets_at || null;
-            for (const limit of limits) {
-                if (!limit) continue;
-                const percent = asPercent(limit.percent != null ? limit.percent : limit.utilization);
-                if (percent == null) continue;
-                const model = limit.scope && limit.scope.model && limit.scope.model.display_name;
-                if ((limit.kind === 'session' || limit.group === 'session') && session == null) {
-                    session = percent;
-                    sessionReset = sessionReset || limit.resets_at;
-                } else if (limit.kind === 'weekly_all' && weekly == null) {
-                    weekly = percent;
-                    weeklyReset = weeklyReset || limit.resets_at;
-                } else if (typeof model === 'string' && /sonnet/i.test(model) && sonnetPercent == null) {
-                    sonnetPercent = percent;
-                    sonnetReset = limit.resets_at;
-                }
-            }
-            if (session == null) continue;
-            data.sessionPercent = session;
-            data.sessionResetTime = formatReset(sessionReset);
-            data.weeklyAllModelsPercent = weekly;
-            data.weeklyAllModelsReset = formatReset(weeklyReset);
-            data.weeklySonnetPercent = sonnetPercent;
-            data.weeklySonnetReset = formatReset(sonnetReset);
-            const extra = usage.extra_usage;
-            if (extra && extra.is_enabled !== false && (extra.utilization != null || extra.used_credits != null || extra.monthly_limit != null)) {
-                data.extraSpent = extra.used_credits ?? extra.used_dollars ?? null;
-                data.extraLimit = extra.monthly_limit ?? extra.limit_dollars ?? null;
-                data.extraPercent = asPercent(extra.utilization);
-                data.extraReset = formatReset(extra.resets_at);
-            }
-            data.error = null;
-            break;
-        }
-        if (data.sessionPercent == null) {
-            data.error = 'Usage response had no session percent.';
-        }
-    } catch (err) {
-        data.error = 'Usage request failed.';
-    }
-    publish();
-})();
-})();
-"#;
-
-fn should_retry_offscreen(payload: &Option<String>) -> bool {
-    payload.is_none()
-}
-
-fn reveal_offscreen<R: Runtime>(window: &tauri::WebviewWindow<R>) {
-    let _ = window.set_always_on_top(false);
-    let _ = window.set_focusable(false);
-    let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
-        -32000.0, -32000.0,
-    )));
-    let _ = window.show();
-}
-
-fn conceal_webview<R: Runtime>(app: &tauri::AppHandle<R>, window: &tauri::WebviewWindow<R>) {
-    let _ = window.hide();
-    let _ = window.set_focusable(true);
-    hide_to_menu_bar(app);
-}
-
-#[tauri::command]
-async fn fetch_usage<R: Runtime>(app: tauri::AppHandle<R>) -> Result<UsageData, String> {
-    if let Some(existing) = app.get_webview_window(CLAUDE_WEBVIEW_LABEL) {
-        if existing.is_visible().unwrap_or(false) {
-            match read_live_href(&app, &existing).await {
-                Some(href) if logged_in_claude_url(&href) => {
-                    let _ = existing.set_always_on_top(false);
-                    let _ = existing.hide();
-                }
-                _ => {
-                    return Ok(UsageData {
-                        is_logged_in: false,
-                        error: Some("Sign in to Claude is already open.".to_string()),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-    }
-
-    let webview = get_or_create_claude_webview(&app, "https://claude.ai/", false)?;
-
-    if let Ok(url) = webview.url() {
-        let url_str = url.to_string();
-        let on_claude = url_str.contains("://claude.ai") || url_str.contains("://www.claude.ai");
-        if on_claude && !logged_in_claude_url(&url_str) {
-            return Ok(UsageData {
-                is_logged_in: false,
-                error: Some("Not logged in to Claude.".to_string()),
-                ..Default::default()
-            });
-        }
-        if !on_claude && !url_str.starts_with("about:") {
-            return Ok(UsageData {
-                is_logged_in: false,
-                error: Some("Not logged in to Claude.".to_string()),
-                ..Default::default()
-            });
-        }
-    }
-
-    // The usage page loads this JSON. Asking for it directly avoids painting
-    // the settings screen. A hidden webview sometimes never runs the request,
-    // so a timeout parks the same webview off-screen and tries once more.
-    let mut payload = read_page_message(&app, &webview, USAGE_FETCH_SCRIPT, 50).await;
-    if should_retry_offscreen(&payload) {
-        reveal_offscreen(&webview);
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        payload = read_page_message(&app, &webview, USAGE_FETCH_SCRIPT, 80).await;
-    }
-    conceal_webview(&app, &webview);
-
-    let Some(payload) = payload else {
-        return Err("Timeout waiting for usage response".to_string());
-    };
-
-    match serde_json::from_str::<UsageData>(&payload) {
-        Ok(data) => Ok(data),
-        Err(e) => Ok(UsageData {
-            error: Some(format!("Failed to parse result: {}", e)),
-            is_logged_in: true,
-            ..Default::default()
-        }),
-    }
-}
-
-fn apply_usage_to_tray<R: Runtime>(app: &tauri::AppHandle<R>, data: &UsageData) {
-    let label = if !data.is_logged_in {
-        "?".to_string()
-    } else if data.error.is_some() || data.session_percent.is_none() {
-        "!".to_string()
-    } else {
-        let weekly = data
-            .weekly_all_models_percent
-            .map(|w| format!("{}%", w))
-            .unwrap_or_else(|| "–".to_string());
-        format!("{}% / {}", data.session_percent.unwrap_or(0), weekly)
-    };
-    let _ = update_tray_label(app.clone(), label);
-    if data.is_logged_in && data.error.is_none() {
-        if let Some(p) = data.session_percent {
-            let color = if p >= 95 {
-                "red"
-            } else if p >= 80 {
-                "orange"
-            } else {
-                "green"
-            };
-            let _ = update_tray_icon(app.clone(), color.to_string());
-        }
-    }
-}
-
-fn emit_usage_updated<R: Runtime>(app: &tauri::AppHandle<R>, data: &UsageData) {
-    apply_usage_to_tray(app, data);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit("usage-updated", data);
-    }
-}
-
-async fn refresh_usage_once<R: Runtime>(app: &tauri::AppHandle<R>) {
+fn notify_for_snapshot<R: Runtime>(app: &tauri::AppHandle<R>, snapshot: &Snapshot) {
     let Some(state) = app.try_state::<UsagePollState>() else {
         return;
+    };
+    let mut pending: Vec<(String, String)> = Vec::new();
+    if let Ok(mut flags) = state.notify_flags.lock() {
+        for account in &snapshot.accounts {
+            let Some(percent) = account.session_percent() else {
+                continue;
+            };
+            let entry = flags.entry(account.id.clone()).or_default();
+            let reset = account
+                .session
+                .as_ref()
+                .and_then(|m| m.reset_text.clone())
+                .map(|t| format!(" Resets in {t}"))
+                .unwrap_or_default();
+            match usage::notify_decision(entry, percent) {
+                Some(NotifyLevel::Critical) => pending.push((
+                    format!("Claude Usage Critical ({})", account.name),
+                    format!("Session at {percent}%!{reset}"),
+                )),
+                Some(NotifyLevel::Warning) => pending.push((
+                    format!("Claude Usage Warning ({})", account.name),
+                    format!("Session at {percent}%.{reset}"),
+                )),
+                None => {}
+            }
+        }
+    }
+    for (title, body) in pending {
+        send_notification(app, &title, &body);
+    }
+}
+
+fn timestamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Reads every account in parallel, then updates the tray, the alerts and
+/// the popup. Returns the new snapshot, or the last one when a refresh is
+/// already running.
+async fn refresh_all<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Snapshot, String> {
+    let Some(state) = app.try_state::<UsagePollState>() else {
+        return Err("App is still starting".to_string());
     };
     if state
         .fetching
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return;
+        return state
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+            .ok_or_else(|| "Refresh already in progress".to_string());
     }
 
-    let result = fetch_usage(app.clone()).await;
+    let snapshot = usage::fetch_all(&state.client, usage::load_specs()).await;
     state.fetching.store(false, Ordering::SeqCst);
 
-    match result {
-        Ok(data) => emit_usage_updated(app, &data),
-        Err(err) => {
-            eprintln!("usage refresh: {err}");
-            let _ = update_tray_label(app.clone(), "!".to_string());
-        }
+    eprintln!("[{}] refresh: {}", timestamp(), usage::log_line(&snapshot.accounts));
+    if let Ok(mut slot) = state.snapshot.lock() {
+        *slot = Some(snapshot.clone());
     }
+    apply_snapshot_to_tray(app, &snapshot);
+    notify_for_snapshot(app, &snapshot);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("usage-updated", &snapshot);
+    }
+    Ok(snapshot)
 }
 
 async fn run_usage_poll_loop<R: Runtime>(app: tauri::AppHandle<R>) {
     tokio::time::sleep(Duration::from_secs(2)).await;
     loop {
-        refresh_usage_once(&app).await;
+        let _ = refresh_all(&app).await;
         tokio::time::sleep(Duration::from_secs(USAGE_REFRESH_SECS)).await;
     }
 }
 
 #[tauri::command]
-async fn refresh_usage_now<R: Runtime>(app: tauri::AppHandle<R>) -> Result<UsageData, String> {
-    let state = app.state::<UsagePollState>();
-    if state
-        .fetching
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("Refresh already in progress".to_string());
-    }
+fn get_usage_snapshot<R: Runtime>(app: tauri::AppHandle<R>) -> Option<Snapshot> {
+    app.try_state::<UsagePollState>()
+        .and_then(|state| state.snapshot.lock().ok().and_then(|s| s.clone()))
+}
 
-    let result = fetch_usage(app.clone()).await;
-    state.fetching.store(false, Ordering::SeqCst);
+#[tauri::command]
+async fn refresh_usage_now<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Snapshot, String> {
+    refresh_all(&app).await
+}
 
-    match result {
-        Ok(data) => {
-            emit_usage_updated(&app, &data);
-            Ok(data)
+/// `claude-usage-bar --print-usage` prints the same numbers the menu bar
+/// shows, without tokens, then exits. It does not start the app.
+fn print_usage_and_exit() -> ! {
+    let code = tauri::async_runtime::block_on(async {
+        let client = match usage::build_client() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let snapshot = usage::fetch_all(&client, usage::load_specs()).await;
+        print!("{}", usage::describe(&snapshot));
+        if snapshot.accounts.iter().any(|a| a.error.is_some()) {
+            1
+        } else {
+            0
         }
-        Err(err) => {
-            let _ = update_tray_label(app.clone(), "!".to_string());
-            Err(err)
-        }
-    }
+    });
+    std::process::exit(code);
 }
 
 #[tauri::command]
@@ -469,65 +212,6 @@ fn present_window<R: Runtime>(app: &tauri::AppHandle<R>, window: &tauri::Webview
     let _ = window.set_focus();
 }
 
-fn logged_in_claude_url(url: &str) -> bool {
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    if without_fragment.contains("accounts.google")
-        || without_fragment.contains("okta.com")
-        || without_fragment.contains("login.microsoftonline.com")
-    {
-        return false;
-    }
-
-    let Some(scheme_end) = without_fragment.find("://") else {
-        return false;
-    };
-    let after_scheme = &without_fragment[scheme_end + 3..];
-    let (host, path) = match after_scheme.find('/') {
-        Some(index) => (&after_scheme[..index], &after_scheme[index..]),
-        None => (after_scheme, "/"),
-    };
-    let host = host.split(':').next().unwrap_or(host);
-    if !(host == "claude.ai" || host.ends_with(".claude.ai")) {
-        return false;
-    }
-
-    let path = path.split('?').next().unwrap_or(path);
-    path != "/login" && !path.starts_with("/login/")
-}
-
-async fn read_page_message<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    webview: &tauri::WebviewWindow<R>,
-    script: &str,
-    attempts: u32,
-) -> Option<String> {
-    clear_page_signal(app);
-    webview.eval(script).ok()?;
-
-    for _ in 0..attempts {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Some(encoded) = take_page_signal(app) {
-            let _ = webview.eval("document.title = 'Claude';");
-            return urlencoding::decode(&encoded).ok().map(|value| value.into_owned());
-        }
-    }
-
-    None
-}
-
-async fn read_live_href<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    webview: &tauri::WebviewWindow<R>,
-) -> Option<String> {
-    read_page_message(
-        app,
-        webview,
-        "document.title = 'TAURI:' + encodeURIComponent(location.href.split('#')[0]);",
-        20,
-    )
-    .await
-}
-
 fn hide_to_menu_bar<R: Runtime>(app: &tauri::AppHandle<R>) {
     #[cfg(not(target_os = "macos"))]
     let _ = app;
@@ -537,58 +221,10 @@ fn hide_to_menu_bar<R: Runtime>(app: &tauri::AppHandle<R>) {
             .get_webview_window("main")
             .and_then(|window| window.is_visible().ok())
             .unwrap_or(false);
-        let login_visible = app
-            .get_webview_window(CLAUDE_WEBVIEW_LABEL)
-            .and_then(|window| window.is_visible().ok())
-            .unwrap_or(false);
-        if !main_visible && !login_visible {
+        if !main_visible {
             let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
         }
     }
-}
-
-#[tauri::command]
-async fn open_login_window<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
-    // Use the same persistent webview for login (shares cookies!)
-    let webview = get_or_create_claude_webview(&app, "https://claude.ai/login", true)?;
-
-    let _ = webview.center();
-    let _ = webview.set_always_on_top(true);
-    present_window(&app, &webview);
-
-    // Monitor for successful login (URL changes to claude.ai without /login)
-    let app_handle = app.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-
-            if let Some(wv) = app_handle.get_webview_window(CLAUDE_WEBVIEW_LABEL) {
-                if let Some(href) = read_live_href(&app_handle, &wv).await {
-                    if logged_in_claude_url(&href) {
-                        let _ = wv.set_always_on_top(false);
-                        let _ = wv.hide();
-                        hide_to_menu_bar(&app_handle);
-                        refresh_usage_once(&app_handle).await;
-                        if let Some(main_window) = app_handle.get_webview_window("main") {
-                            let _ = main_window.emit("login-success", ());
-                        }
-                        break;
-                    }
-                }
-                // Check if window is still visible (user might have closed it)
-                if !wv.is_visible().unwrap_or(false) {
-                    let _ = wv.set_always_on_top(false);
-                    hide_to_menu_bar(&app_handle);
-                    break;
-                }
-            } else {
-                // Webview was destroyed
-                break;
-            }
-        }
-    });
-
-    Ok(())
 }
 
 fn show_window_at_tray<R: Runtime>(app: &tauri::AppHandle<R>, tray_x: f64, tray_y: f64, tray_width: f64, tray_height: f64) {
@@ -718,6 +354,10 @@ fn ensure_launch_agent_loaded<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|a| a == "--print-usage") {
+        print_usage_and_exit();
+    }
+
     #[cfg(target_os = "macos")]
     exit_if_already_running();
 
@@ -731,7 +371,6 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            app.manage(PageSignal(Mutex::new(None)));
             app.manage(UsagePollState::new());
 
             #[cfg(target_os = "macos")]
@@ -762,7 +401,7 @@ pub fn run() {
                         "refresh" => {
                             let app = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                refresh_usage_once(&app).await;
+                                let _ = refresh_all(&app).await;
                             });
                         }
                         "quit" => {
@@ -824,9 +463,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             update_tray_label,
             update_tray_icon,
-            fetch_usage,
-            refresh_usage_now,
-            open_login_window
+            get_usage_snapshot,
+            refresh_usage_now
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
